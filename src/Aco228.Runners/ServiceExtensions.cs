@@ -6,6 +6,7 @@ using Aco228.MongoDb.Services;
 using Aco228.Runners.Core;
 using Aco228.Runners.Core.Tasks;
 using Aco228.Runners.Models.Actions.Exceptions;
+using Aco228.Runners.Models.Resources;
 using Aco228.Runners.Services;
 using Aco228.Runners.Services.Background;
 using Microsoft.Extensions.DependencyInjection;
@@ -52,6 +53,7 @@ public static class ServiceExtensions
         TaskManagerConstants.IsSyncRequired = isSyncRequired;
         TaskManagerConstants.CanPerformRestart = canPerformRestart;
         services.RegisterBackgroundServices<TaskManagerService>();
+        services.RegisterBackgroundServices<ResourceMonitorService>();
     }
 
     public static void RegisterBackgroundServices<T>(this IServiceCollection services) where T : HostServiceBase
@@ -65,8 +67,12 @@ public static class ServiceExtensions
         services.AddSingleton<IHostMachineService>(new HostMachineService(machineContract));
     }
 
-    public static void ConfigureRunBackgroundServices(this IServiceCollection services, HostMachineContract machineContract)
+    public static void ConfigureRunBackgroundServices(
+        this IServiceCollection services,
+        HostMachineContract machineContract,
+        HostMachineType defaultMachineType = HostMachineType.Deamon)
     {
+        HostMachineService.DefaultMachineType = defaultMachineType;
         services.AddHostedService<HeartbeatBackgroundService>();
         services.RegisterPostBuildActionAsync(async (pr) =>
         {

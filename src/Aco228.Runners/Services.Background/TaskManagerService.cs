@@ -12,6 +12,8 @@ using Aco228.Runners.Core;
 using Aco228.Runners.Core.Tasks;
 using Aco228.Runners.Documents;
 using Aco228.Runners.Extensions;
+using Aco228.Runners.Helpers.Resources;
+using Aco228.Runners.Models.Resources;
 using Aco228.Runners.Models.TaskManager;
 
 namespace Aco228.Runners.Services.Background;
@@ -31,9 +33,19 @@ public class TaskManagerService : HostServiceBase
     public bool IsRestartAlreadyRequested => _shutdownRequestedDate != null;
     public int MaximumPerTurn { get; set; } = 14;
 
+    // light tasks always fill MaximumPerTurn, extra slots open only while the machine is below the resume mark
+    public const double ExtraSlotsRatio = 0.3;
+    public int CurrentLimit { get; private set; } = 14;
+    public bool IsThrottled { get; private set; }
+    public string? ThrottleReason { get; private set; }
+    public ResourceLoad? CurrentLoad { get; private set; }
+
     private DateTime? _shutdownRequestedDate = null;
     private bool _rebuildOnShutdown = false;
     private readonly IMongoRepo<TaskDocument> _taskRepo;
+    private readonly IMongoRepo<HostMachineStatDocument> _statRepo;
+    private MinuteStats _minute = new();
+    private DateTime _minuteStartUtc;
     private readonly IHostMachineService _hostMachineService;
     private List<TaskDefinition> Tasks { get; set; } = new();
     public ConcurrentDictionary<string, TaskCapsule> RunningTasks { get; private set; } = new();
@@ -42,9 +54,11 @@ public class TaskManagerService : HostServiceBase
     
     public TaskManagerService(
         IMongoRepo<TaskDocument> taskRepo,
+        IMongoRepo<HostMachineStatDocument> statRepo,
         IHostMachineService hostMachineService)
     {
         _taskRepo = taskRepo;
+        _statRepo = statRepo;
         _hostMachineService = hostMachineService;
         Instance = this;
     }
@@ -58,6 +72,7 @@ public class TaskManagerService : HostServiceBase
         var envMaxPerTurn = Environment.GetEnvironmentVariable("MAX_PER_TURN") ?? "14";
         if(int.TryParse(envMaxPerTurn, out int maxPerTurn))
             MaximumPerTurn = maxPerTurn;
+        CurrentLimit = MaximumPerTurn;
 
         if (string.IsNullOrEmpty(_hostMachineService.Name))
             throw new InvalidOperationException($"Unknown machine name on TaskManagerInitialize");
@@ -111,6 +126,9 @@ public class TaskManagerService : HostServiceBase
     protected override async Task ExecuteTick()
     {
         await HandleCurrentTasks();
+        UpdateThrottle();
+        _minute.Observe(this);
+        await FlushMinuteStats();
         if (_shutdownRequestedDate != null && _rebuildOnShutdown && SelfUpdateService.State == SelfUpdateState.Failed)
         {
             // Failed build costs nothing: leave shutdown mode and keep running the current version
@@ -152,9 +170,9 @@ public class TaskManagerService : HostServiceBase
             PauseUntil = null;   
         }
         
-        if (RunningTasks.Count >= MaximumPerTurn)
+        if (RunningTasks.Count >= CurrentLimit)
         {
-            Console.WriteLine("Tick (max)"); 
+            Console.WriteLine($"Tick (max) {LoadLog()}"); 
             return;   
         }
         
@@ -188,13 +206,25 @@ public class TaskManagerService : HostServiceBase
         }
 
         candidates = candidates.OrderByDescending(x => x.PriorityIndex).ThenBy(x => x.Document.LastExecutionUtc).ToList();
+        var heavyStarted = false;
         foreach (var candidate in candidates)
         {
-            if (RunningTasks.Count >= MaximumPerTurn)
+            if (RunningTasks.Count >= CurrentLimit)
             {
-                Console.WriteLine("Tick (can_max)");
+                Console.WriteLine($"Tick (can_max) {LoadLog()}");
                 return;
             }
+
+            var isHeavy = candidate.ResourceProfile == TaskResourceProfile.Heavy;
+            if (isHeavy && IsThrottled)
+            {
+                _minute.HeldHeavyTasks.Add(candidate.Name);
+                continue;
+            }
+
+            // one heavy start per tick, so its load shows before the next one starts
+            if (isHeavy && heavyStarted)
+                continue;
             
             var taskCapsule = new TaskCapsule(this, candidate);
             var canRun = await taskCapsule.TryStart(forceExecute: false);
@@ -202,10 +232,131 @@ public class TaskManagerService : HostServiceBase
             {
                 Console.WriteLine($" ++ adding task {taskCapsule.Name}");
                 RunningTasks.TryAdd(taskCapsule.Name, taskCapsule);
+                _minute.StartedTasks.Add(taskCapsule.Name);
+                heavyStarted |= isHeavy;
             }
         }
         
-        Console.WriteLine($"Tick (exe) (running: {RunningTasks.Count}/{MaximumPerTurn}, ct: {CompletedTasks.Count})");
+        Console.WriteLine($"Tick (exe) (running: {RunningTasks.Count}/{CurrentLimit}, ct: {CompletedTasks.Count}) {LoadLog()}");
+    }
+
+    private void UpdateThrottle()
+    {
+        var load = ResourceMonitorService.Instance?.Current;
+        CurrentLoad = load;
+        if (load == null)
+        {
+            // unknown load: behave as before, fixed limit and no throttling
+            IsThrottled = false;
+            ThrottleReason = null;
+            CurrentLimit = MaximumPerTurn;
+            return;
+        }
+
+        var thresholds = _hostMachineService.ResourceThresholds;
+        var wasThrottled = IsThrottled;
+        if (load.Peak >= thresholds.StopPercent)
+            IsThrottled = true;
+        else if (load.Peak < thresholds.ResumePercent)
+            IsThrottled = false;
+
+        ThrottleReason = IsThrottled
+            ? (load.CpuPercent >= load.RamPercent ? $"cpu {load.CpuPercent:0}%" : $"ram {load.RamPercent:0}%")
+            : null;
+
+        CurrentLimit = !IsThrottled && load.Peak < thresholds.ResumePercent
+            ? MaximumPerTurn + (int)Math.Ceiling(MaximumPerTurn * ExtraSlotsRatio)
+            : MaximumPerTurn;
+
+        if (wasThrottled != IsThrottled)
+        {
+            Console.WriteLine(IsThrottled ? $"--- Throttled ({ThrottleReason}), heavy tasks wait" : "--- Throttle released");
+            OnStateChanged?.Invoke();
+        }
+    }
+
+    private string LoadLog()
+        => CurrentLoad == null
+            ? "(load: n/a)"
+            : $"(cpu {CurrentLoad.CpuPercent:0}% ram {CurrentLoad.RamPercent:0}%{(IsThrottled ? $", throttled: {ThrottleReason}" : "")})";
+
+    private async Task FlushMinuteStats()
+    {
+        var now = DateTime.UtcNow;
+        var minuteStart = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0, DateTimeKind.Utc);
+        if (_minuteStartUtc == default)
+            _minuteStartUtc = minuteStart;
+
+        if (minuteStart == _minuteStartUtc)
+            return;
+
+        var minute = _minute;
+        var minuteStartUtc = _minuteStartUtc;
+        _minute = new MinuteStats();
+        _minuteStartUtc = minuteStart;
+        _minute.Observe(this);
+
+        var resources = ResourceMonitorService.Instance?.TakeMinute();
+        var thresholds = _hostMachineService.ResourceThresholds;
+        try
+        {
+            await _statRepo.InsertOrUpdateAsync(new HostMachineStatDocument
+            {
+                MachineName = _hostMachineService.Name,
+                ApplicationName = _hostMachineService.ApplicationName,
+                MachineType = _hostMachineService.MachineType,
+                MinuteUtc = minuteStartUtc,
+                CpuAvg = resources?.CpuAvg,
+                CpuMin = resources?.CpuMin,
+                CpuMax = resources?.CpuMax,
+                RamAvg = resources?.RamAvg,
+                RamMin = resources?.RamMin,
+                RamMax = resources?.RamMax,
+                RunningMin = minute.RunningMin == int.MaxValue ? 0 : minute.RunningMin,
+                RunningMax = minute.RunningMax,
+                HeavyRunningMax = minute.HeavyRunningMax,
+                Limit = minute.Limit,
+                MaximumPerTurn = MaximumPerTurn,
+                StopPercent = thresholds.StopPercent,
+                ResumePercent = thresholds.ResumePercent,
+                IsThrottled = minute.ThrottleReason != null,
+                ThrottleReason = minute.ThrottleReason,
+                IsPaused = minute.IsPaused,
+                RunningTasks = minute.RunningTasks.OrderBy(x => x).ToList(),
+                StartedTasks = minute.StartedTasks.OrderBy(x => x).ToList(),
+                HeldHeavyTasks = minute.HeldHeavyTasks.OrderBy(x => x).ToList(),
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"--- Failed to store machine stats: {ex.Message}");
+        }
+    }
+
+    private class MinuteStats
+    {
+        public int RunningMin { get; private set; } = int.MaxValue;
+        public int RunningMax { get; private set; }
+        public int HeavyRunningMax { get; private set; }
+        public int Limit { get; private set; }
+        public string? ThrottleReason { get; private set; }
+        public bool IsPaused { get; private set; }
+        public HashSet<string> RunningTasks { get; } = new();
+        public HashSet<string> StartedTasks { get; } = new();
+        public HashSet<string> HeldHeavyTasks { get; } = new();
+
+        public void Observe(TaskManagerService manager)
+        {
+            var running = manager.RunningTasks.Values.ToList();
+            RunningMin = Math.Min(RunningMin, running.Count);
+            RunningMax = Math.Max(RunningMax, running.Count);
+            HeavyRunningMax = Math.Max(HeavyRunningMax, running.Count(x => x.IsHeavy));
+            Limit = manager.CurrentLimit;
+            ThrottleReason = manager.ThrottleReason ?? ThrottleReason;
+            IsPaused |= manager.IsPaused;
+            foreach (var task in running)
+                RunningTasks.Add(task.Name);
+        }
     }
 
     public void AddOrRemoveIgnoreTask(string taskName) 

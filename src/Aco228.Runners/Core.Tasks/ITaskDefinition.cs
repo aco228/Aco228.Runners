@@ -1,6 +1,7 @@
 ﻿using Aco228.Common;
 using Aco228.MongoDb.Extensions.MongoDocuments;
 using Aco228.Runners.Documents;
+using Aco228.Runners.Models.Resources;
 using Aco228.Runners.Models.Timings;
 
 
@@ -31,6 +32,7 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
     public override DateTime? LastExecutionInUtc => Document?.LastExecutionUtc;
     public override DateTime? LastSuccessExecutionInUtc => Document?.LastSuccessExecutionInUtc;
     public int PriorityIndex { get; set; } = 0;
+    public TaskResourceProfile ResourceProfile { get; set; } = TaskResourceProfile.Light;
     public bool? ImmediateExecutionRequested { get; set; } = false;
 
     public TaskDefinition(Type type)
@@ -42,6 +44,7 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
     {
         var instance = Activator.CreateInstance(Type) as TaskBase;
         Category = instance!.Category;
+        ResourceProfile = instance.ResourceProfile;
         return instance;
     }
 

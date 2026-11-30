@@ -1,4 +1,5 @@
 ﻿using Aco228.Runners.Extensions;
+using Aco228.Runners.Models.Resources;
 using Aco228.Runners.Services.Background;
 
 namespace Aco228.Runners.Core.Tasks;
@@ -8,6 +9,7 @@ public class TaskCapsule
     private readonly TaskManagerService _manager;
     public string Name => TaskDefinition.Name;
     public string? Category => TaskDefinition.Category;
+    public bool IsHeavy => TaskDefinition.ResourceProfile == TaskResourceProfile.Heavy;
     public DateTime StartTime { get; private set; } = DateTime.Now;
     public TaskBase Task { get; private set; }
     public TaskDefinition TaskDefinition { get; private set; }

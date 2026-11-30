@@ -2,6 +2,7 @@
 using Aco228.Runners.Extensions;
 using Aco228.Runners.Helpers.Tasks;
 using Aco228.Runners.Models.Actions.Exceptions;
+using Aco228.Runners.Models.Resources;
 using Aco228.Runners.Models.Timings;
 
 namespace Aco228.Runners.Core.Tasks;
@@ -35,7 +36,8 @@ public abstract class TaskBase : TaskDateDefinition, ITask
     protected TaskStateMachine StateMachine { get; set; } = new();
     public EventHandler? OnCompleted;
     public virtual int PriorityIndex { get; } = 0;
-    
+    public virtual TaskResourceProfile ResourceProfile { get; } = TaskResourceProfile.Light;
+
     internal ITaskDefinition? TaskDefinition { get; set; } 
     internal virtual bool RunSync { get; } = false;
     internal bool IsPrepared { get; set; } = false;

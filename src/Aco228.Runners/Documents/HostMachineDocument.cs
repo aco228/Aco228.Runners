@@ -1,5 +1,6 @@
 ﻿using Aco228.MongoDb.Models;
 using Aco228.MongoDb.Models.Attributes;
+using Aco228.Runners.Models.Resources;
 using MongoDB.Bson.Serialization.Attributes;
 
 namespace Aco228.Runners.Documents;
@@ -13,6 +14,13 @@ public class HostMachineDocument : MongoDocument
     
     public DateTime? LastTickUtc { get; set; }
     public DateTime? StartTimeUtc { get; set; }
+
+    // set from the app on first start, changeable from the UI
+    public HostMachineType? MachineType { get; set; }
+
+    // overrides of the machine type CPU/RAM marks, null = machine type default
+    public int? ResourceStopPercent { get; set; }
+    public int? ResourceResumePercent { get; set; }
 
     // set from the UI, read by the facebook scrape task on every run
     public bool IsFacebookScrapeEnabled { get; set; }
