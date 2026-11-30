@@ -20,7 +20,7 @@ public static class HostMachineTypes
     // a deamon only runs tasks and can use the whole machine, a web server keeps room to serve the web
     public static ResourceThresholds Defaults(HostMachineType type) => type switch
     {
-        HostMachineType.WebServer => new(80, 65),
+        HostMachineType.WebServer => new(85, 70),
         _ => new(95, 85),
     };
 

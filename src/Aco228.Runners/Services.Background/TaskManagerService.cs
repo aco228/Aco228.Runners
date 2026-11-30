@@ -265,7 +265,7 @@ public class TaskManagerService : HostServiceBase
             : null;
 
         CurrentLimit = !IsThrottled && load.Peak < thresholds.ResumePercent
-            ? MaximumPerTurn + (int)Math.Ceiling(MaximumPerTurn * ExtraSlotsRatio)
+            ? MaximumPerTurn + (int)(MaximumPerTurn * ExtraSlotsRatio)
             : MaximumPerTurn;
 
         if (wasThrottled != IsThrottled)
