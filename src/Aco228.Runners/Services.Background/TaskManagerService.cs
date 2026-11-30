@@ -24,6 +24,7 @@ public class TaskManagerService : HostServiceBase
     public static event Action? OnStateChanged;
     public bool IsPaused => PauseUntil != null;
     public bool IsOnShutdown => _shutdownRequestedDate != null;
+    public DateTime? ShutdownRequestedDate => _shutdownRequestedDate;
 
     public DateTime? PauseUntil { get; set; } = null;
     protected override TimeSpan DelayBetweenRetries => Delay;
