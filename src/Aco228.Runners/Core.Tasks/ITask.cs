@@ -37,6 +37,8 @@ public abstract class TaskBase : TaskDateDefinition, ITask
     public EventHandler? OnCompleted;
     public virtual int PriorityIndex { get; } = 0;
     public virtual TaskResourceProfile ResourceProfile { get; } = TaskResourceProfile.Light;
+    // heavy tasks run only on deamons, so the web server keeps its CPU for the web; true lets this one run on a web server too
+    public virtual bool IsHeavyAllowedOnWebServer { get; } = false;
 
     internal ITaskDefinition? TaskDefinition { get; set; } 
     internal virtual bool RunSync { get; } = false;

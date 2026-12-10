@@ -195,6 +195,11 @@ public class TaskManagerService : HostServiceBase
 
             if (!taskDefinition.IsTimeOkay())
                 continue;
+
+            if (_hostMachineService.MachineType == HostMachineType.WebServer
+                && taskDefinition.ResourceProfile == TaskResourceProfile.Heavy
+                && !taskDefinition.IsHeavyAllowedOnWebServer)
+                continue;
             
             candidates.Add(taskDefinition);
         }

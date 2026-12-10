@@ -33,6 +33,7 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
     public override DateTime? LastSuccessExecutionInUtc => Document?.LastSuccessExecutionInUtc;
     public int PriorityIndex { get; set; } = 0;
     public TaskResourceProfile ResourceProfile { get; set; } = TaskResourceProfile.Light;
+    public bool IsHeavyAllowedOnWebServer { get; set; } = false;
     public bool? ImmediateExecutionRequested { get; set; } = false;
 
     public TaskDefinition(Type type)
@@ -45,6 +46,7 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
         var instance = Activator.CreateInstance(Type) as TaskBase;
         Category = instance!.Category;
         ResourceProfile = instance.ResourceProfile;
+        IsHeavyAllowedOnWebServer = instance.IsHeavyAllowedOnWebServer;
         return instance;
     }
 
