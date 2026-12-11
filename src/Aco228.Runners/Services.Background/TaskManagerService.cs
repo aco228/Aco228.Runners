@@ -15,6 +15,8 @@ using Aco228.Runners.Extensions;
 using Aco228.Runners.Helpers.Resources;
 using Aco228.Runners.Models.Resources;
 using Aco228.Runners.Models.TaskManager;
+using Aco228.Runners.Models.Tasks;
+using MongoDB.Driver;
 
 namespace Aco228.Runners.Services.Background;
 
@@ -40,24 +42,35 @@ public class TaskManagerService : HostServiceBase
     public string? ThrottleReason { get; private set; }
     public ResourceLoad? CurrentLoad { get; private set; }
 
+    // bump when the TaskStates format changes; machines take shared tasks only while no online web server is older
+    public const int TaskSchemaVersion = 2;
+    public string RunningOn => $"{_hostMachineService.Name}/{_hostMachineService.ApplicationName}";
+    public bool IsSharedAllowed { get; private set; }
+
     private DateTime? _shutdownRequestedDate = null;
     private bool _rebuildOnShutdown = false;
-    private readonly IMongoRepo<TaskDocument> _taskRepo;
+    private readonly TaskStateStore _store;
+    private readonly IMongoRepo<HostMachineDocument> _hostMachineRepo;
+    private DateTime _lastSharedGuardCheckUtc = DateTime.MinValue;
     private readonly IMongoRepo<HostMachineStatDocument> _statRepo;
     private MinuteStats _minute = new();
     private DateTime _minuteStartUtc;
     private readonly IHostMachineService _hostMachineService;
     private List<TaskDefinition> Tasks { get; set; } = new();
+    // keyed by TaskCapsule.RunId
     public ConcurrentDictionary<string, TaskCapsule> RunningTasks { get; private set; } = new();
-    public HashSet<string> CompletedTasks { get; private set; } = new();
+    private readonly ConcurrentDictionary<string, TaskCapsule> _completedTasks = new();
     public ConcurrentList<TaskIgnore> TaskIgnores { get; set; } = new();
     
     public TaskManagerService(
         IMongoRepo<TaskDocument> taskRepo,
+        IMongoRepo<TaskStateDocument> stateRepo,
+        IMongoRepo<HostMachineDocument> hostMachineRepo,
         IMongoRepo<HostMachineStatDocument> statRepo,
         IHostMachineService hostMachineService)
     {
-        _taskRepo = taskRepo;
+        _store = new TaskStateStore(stateRepo, taskRepo);
+        _hostMachineRepo = hostMachineRepo;
         _statRepo = statRepo;
         _hostMachineService = hostMachineService;
         Instance = this;
@@ -77,50 +90,152 @@ public class TaskManagerService : HostServiceBase
         if (string.IsNullOrEmpty(_hostMachineService.Name))
             throw new InvalidOperationException($"Unknown machine name on TaskManagerInitialize");
         
-        var currentTasks = await _taskRepo.Track().Full().Eq(x => x.Owner, _hostMachineService.Name).ToListAsync();
+        await _store.EnsureIndex();
+        await _store.ReleaseLeftoverLocks(RunningOn);
+
         foreach (var taskType in TaskCollection.Tasks)
         {
             var taskDefinition = new TaskDefinition(taskType);
             var instance = taskDefinition.CreateInstance();
-            
-            var taskDocument = currentTasks.FirstOrDefault(x => x.Name == taskType.Name);
-            if (taskDocument == null)
-            {
-                taskDocument = new() { Name = taskType.Name, Owner = _hostMachineService.Name };
-                currentTasks.Add(taskDocument);
-            }
-
-            taskDocument.Delay = instance.Delay;
-            taskDocument.DelaySuccess = instance.DelaySuccess;
-            taskDocument.From = instance.From;
-            taskDocument.To = instance.To;
-            taskDocument.OnlyOnDays = instance.OnlyOnDays;
-            taskDefinition.Document = taskDocument;
             taskDefinition.PriorityIndex = instance.PriorityIndex;
             Tasks.Add(taskDefinition);
         }
-        
-        await _taskRepo.InsertOrUpdateManyAsync(currentTasks);
+
+        var ownTasks = Tasks.Where(x => !x.IsShared).ToList();
+        var ownDocuments = await _store.Ensure(ownTasks, _hostMachineService.Name, _hostMachineService.Name, createMissing: true);
+        foreach (var definition in ownTasks)
+            definition.Document = ownDocuments.First(x => x.Name == definition.Name);
+
+        await RefreshSharedGuard(force: true);
+        await EnsureSharedDocuments();
     }
+
+    private bool IsWebServer => _hostMachineService.MachineType == HostMachineType.WebServer;
+
+    // Daemons take shared tasks only when no online web server runs an app from before TaskStates:
+    // that one still runs every task on its own schedule.
+    private async Task RefreshSharedGuard(bool force = false)
+    {
+        if (!force && DateTime.UtcNow - _lastSharedGuardCheckUtc < TimeSpan.FromMinutes(1))
+            return;
+
+        _lastSharedGuardCheckUtc = DateTime.UtcNow;
+        if (IsWebServer)
+        {
+            IsSharedAllowed = true;
+            return;
+        }
+
+        var onlineFrom = DateTime.UtcNow.AddMinutes(-5);
+        var webServers = await _hostMachineRepo.GetCollection()
+            .Find(Builders<HostMachineDocument>.Filter.Eq(x => x.MachineType, HostMachineType.WebServer)
+                  & Builders<HostMachineDocument>.Filter.Gt(x => x.LastTickUtc, onlineFrom))
+            .ToListAsync();
+
+        var wasAllowed = IsSharedAllowed;
+        IsSharedAllowed = webServers.All(x => x.TaskSchemaVersion >= TaskSchemaVersion);
+        if (wasAllowed != IsSharedAllowed)
+            Console.WriteLine(IsSharedAllowed ? "--- Shared tasks allowed" : "--- Shared tasks held: a web server runs an older app");
+    }
+
+    // The web server creates the shared documents from its own old dates. A daemon creates only the ones still missing
+    // once shared tasks are allowed, from the dates of the web server.
+    private async Task EnsureSharedDocuments()
+    {
+        var missing = Tasks.Where(x => x.IsShared && x.Document == null).ToList();
+        if (!missing.Any() || !IsSharedAllowed)
+            return;
+
+        var seedOwner = IsWebServer ? _hostMachineService.Name : await FindWebServerName();
+        var documents = await _store.Ensure(missing, TaskStateDocument.SharedOwner, seedOwner ?? "", createMissing: true);
+        foreach (var definition in missing)
+            definition.Document = documents.FirstOrDefault(x => x.Name == definition.Name)!;
+    }
+
+    private async Task<string?> FindWebServerName()
+    {
+        var webServer = await _hostMachineRepo.GetCollection()
+            .Find(Builders<HostMachineDocument>.Filter.Eq(x => x.MachineType, HostMachineType.WebServer))
+            .SortByDescending(x => x.LastTickUtc)
+            .FirstOrDefaultAsync();
+        return webServer?.MachineName;
+    }
+
+    // other machines run the shared tasks too, so their dates and locks are read every tick
+    private async Task RefreshSharedDocuments()
+    {
+        if (!Tasks.Any(x => x.IsShared && x.Document != null))
+            return;
+
+        var documents = await _store.LoadShared();
+        foreach (var definition in Tasks.Where(x => x.IsShared && x.Document != null))
+        {
+            if (RunningTasks.Values.Any(x => x.Name == definition.Name))
+                continue;
+
+            var fresh = documents.FirstOrDefault(x => x.Name == definition.Name);
+            if (fresh == null)
+                continue;
+
+            var document = definition.Document;
+            document.LastExecutionUtc = fresh.LastExecutionUtc;
+            document.LastSuccessExecutionInUtc = fresh.LastSuccessExecutionInUtc;
+            document.RunId = fresh.RunId;
+            document.RunningOn = fresh.RunningOn;
+            document.RunStartedUtc = fresh.RunStartedUtc;
+            document.HeartbeatUtc = fresh.HeartbeatUtc;
+        }
+    }
+
+    private static bool IsLockedElsewhere(TaskDefinition definition)
+        => definition.IsShared
+           && definition.Document.RunId != null
+           && definition.Document.HeartbeatUtc > DateTime.UtcNow - TaskStateStore.LockExpiry;
 
     private async Task HandleCurrentTasks()
     {
-        var completedSnapshot = CompletedTasks.ToList();
-        foreach (var completedTask in completedSnapshot)
+        foreach (var runId in _completedTasks.Keys.ToList())
         {
-            var taskDefinition = Tasks.FirstOrDefault(x => x.Name.Equals(completedTask));
-            RunningTasks.TryRemove(completedTask, out _);
-            if (taskDefinition != null)
+            if (!_completedTasks.TryRemove(runId, out var capsule))
+                continue;
+
+            RunningTasks.TryRemove(runId, out _);
+            var task = capsule.Task;
+            var document = capsule.TaskDefinition.Document;
+
+            // skipped runs and runs abandoned at the time limit count as executed, as before
+            var result = task.HasReachedEnd ? task.Result : TaskRunResult.Timeout;
+            if (!task.HasReachedEnd || result == TaskRunResult.Skipped)
+                document.LastExecutionUtc = DateTime.UtcNow;
+
+            try
             {
-                taskDefinition.Document.LastExecutionUtc = DateTime.UtcNow;
-                await taskDefinition.Document.InsertOrUpdateSingleAsync();
+                var durationMs = (long)(DateTime.Now - capsule.StartTime).TotalMilliseconds;
+                await _store.Finish(document, capsule.RunId, RunningOn, result, durationMs);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"--- Failed to store the finish of {capsule.Name}: {ex.Message}");
             }
         }
-        CompletedTasks.Clear();
         
         TaskIgnores.ValidateIgnoreTasks();
         foreach (var (_, taskCapsule) in RunningTasks)
+        {
             await taskCapsule.Validate();
+            if (DateTime.UtcNow - taskCapsule.LastHeartbeatUtc < TaskStateStore.HeartbeatInterval)
+                continue;
+
+            taskCapsule.LastHeartbeatUtc = DateTime.UtcNow;
+            try
+            {
+                await _store.Heartbeat(taskCapsule.TaskDefinition.Document, taskCapsule.RunId);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"--- Failed heartbeat of {taskCapsule.Name}: {ex.Message}");
+            }
+        }
     }
 
     protected override async Task ExecuteTick()
@@ -142,7 +257,7 @@ public class TaskManagerService : HostServiceBase
         {
             if ((DateTime.Now - _shutdownRequestedDate.Value).TotalMinutes < 25 && RunningTasks.Count > 0)
             {
-                Console.WriteLine("--- Under shutdown mode. Waiting: " + string.Join(", ", RunningTasks.Keys));
+                Console.WriteLine("--- Under shutdown mode. Waiting: " + string.Join(", ", RunningTasks.Values.Select(x => x.Name)));
                 return;
             }
 
@@ -176,8 +291,15 @@ public class TaskManagerService : HostServiceBase
             return;   
         }
         
+        await RefreshSharedGuard();
+        await EnsureSharedDocuments();
+        if (IsSharedAllowed)
+            await RefreshSharedDocuments();
+
         var candidates = new List<TaskDefinition>();
-        var taskDefinitions = Tasks.OrderByDescending(x => x.PriorityIndex)
+        var taskDefinitions = Tasks
+            .Where(x => x.Document != null)
+            .OrderByDescending(x => x.PriorityIndex)
             .ThenByDescending(x => x.Document.LastExecutionUtc)
             .ToList();
         
@@ -187,6 +309,12 @@ public class TaskManagerService : HostServiceBase
                 continue;
             
             if (RunningTasks.Any(x => x.Value.Name == taskDefinition.Name))
+                continue;
+
+            if (taskDefinition.RunMode == TaskRunMode.WebOnly && !IsWebServer)
+                continue;
+
+            if (taskDefinition.IsShared && (!IsSharedAllowed || IsLockedElsewhere(taskDefinition)))
                 continue;
 
             if (!string.IsNullOrEmpty(taskDefinition.Category) 
@@ -231,18 +359,18 @@ public class TaskManagerService : HostServiceBase
             if (isHeavy && heavyStarted)
                 continue;
             
-            var taskCapsule = new TaskCapsule(this, candidate);
+            var taskCapsule = new TaskCapsule(this, _store, candidate);
             var canRun = await taskCapsule.TryStart(forceExecute: false);
             if (canRun)
             {
                 Console.WriteLine($" ++ adding task {taskCapsule.Name}");
-                RunningTasks.TryAdd(taskCapsule.Name, taskCapsule);
+                RunningTasks.TryAdd(taskCapsule.RunId, taskCapsule);
                 _minute.StartedTasks.Add(taskCapsule.Name);
                 heavyStarted |= isHeavy;
             }
         }
         
-        Console.WriteLine($"Tick (exe) (running: {RunningTasks.Count}/{CurrentLimit}, ct: {CompletedTasks.Count}) {LoadLog()}");
+        Console.WriteLine($"Tick (exe) (running: {RunningTasks.Count}/{CurrentLimit}, ct: {_completedTasks.Count}) {LoadLog()}");
     }
 
     private void UpdateThrottle()
@@ -405,8 +533,8 @@ public class TaskManagerService : HostServiceBase
     
     internal void OnTaskFinished(TaskCapsule task)
     {
-        Console.WriteLine($" -- finished task {task.Name}");
-        CompletedTasks.Add(task.Name);
+        if (_completedTasks.TryAdd(task.RunId, task))
+            Console.WriteLine($" -- finished task {task.Name}");
     }
 
     protected async Task TryToSync()
@@ -449,10 +577,18 @@ public class TaskManagerService : HostServiceBase
             return;
         }
         
+        if (task.Document == null)
+        {
+            Console.WriteLine($" ||| RequestTaskExecution. No state yet: {taskName}");
+            return;
+        }
+
         Console.WriteLine($" ||| RequestTaskExecution. Scheduled: {taskName}");
         task.Document.LastExecutionUtc = DateTime.MinValue;
         task.Document.LastSuccessExecutionInUtc = DateTime.MinValue;
         task.ImmediateExecutionRequested = true;
+        // shared: any machine picks it up
+        _ = _store.ResetDates(task.Document);
     }
 
     public TaskManagerSyncResponse GetSyncModel()

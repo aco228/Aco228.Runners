@@ -3,6 +3,7 @@ using Aco228.Runners.Extensions;
 using Aco228.Runners.Helpers.Tasks;
 using Aco228.Runners.Models.Actions.Exceptions;
 using Aco228.Runners.Models.Resources;
+using Aco228.Runners.Models.Tasks;
 using Aco228.Runners.Models.Timings;
 
 namespace Aco228.Runners.Core.Tasks;
@@ -31,8 +32,8 @@ public abstract class TaskBase : TaskDateDefinition, ITask
     public virtual bool PanicOnException { get; } = true;
     public virtual string? Description { get; } = null;
     public virtual string? Category { get; } = null;
-    public virtual bool IsDistributed { get; } = false; 
-    public TaskDocument? Document { get; set; }
+    public virtual TaskRunMode RunMode => TaskRunMode.Shared;
+    public TaskStateDocument? Document { get; set; }
     protected TaskStateMachine StateMachine { get; set; } = new();
     public EventHandler? OnCompleted;
     public virtual int PriorityIndex { get; } = 0;
@@ -44,6 +45,10 @@ public abstract class TaskBase : TaskDateDefinition, ITask
     internal virtual bool RunSync { get; } = false;
     internal bool IsPrepared { get; set; } = false;
     internal DateTime StartTime { get; set; }
+    internal TaskRunResult Result { get; private set; } = TaskRunResult.None;
+    // set when ExecuteTask got to its end, false when the run was abandoned (cancelled by the task manager)
+    internal bool HasReachedEnd { get; private set; }
+    private int _onFinishCalled = 0;
     public virtual TimeSpan MaximumExecutionAllowed { get; } = TimeSpan.FromMinutes(20);
     protected CancellationToken CancellationToken { get; set; }
     public override DateTime? LastExecutionInUtc => TaskDefinition?.LastExecutionInUtc ?? Document?.LastExecutionUtc;
@@ -73,6 +78,7 @@ public abstract class TaskBase : TaskDateDefinition, ITask
         Name = name;
         StartTime = DateTime.Now;
         CancellationToken = cancellationToken;
+        var lastExecutionUtc = DateTime.UtcNow;
 
         try
         {
@@ -81,7 +87,9 @@ public abstract class TaskBase : TaskDateDefinition, ITask
             var isTimeOk = this.IsTimeOkay();
             if (!forceExecute && !isTimeOk)
             {
+                Result = TaskRunResult.Skipped;
                 Document?.LastExecutionUtc = DateTime.UtcNow;
+                HasReachedEnd = true;
                 OnCompleted?.Invoke(this, EventArgs.Empty);
                 return;
             }
@@ -90,6 +98,8 @@ public abstract class TaskBase : TaskDateDefinition, ITask
             IsPrepared = false;
             if (!forceExecute && !canRun)
             {
+                Result = TaskRunResult.Skipped;
+                HasReachedEnd = true;
                 OnCompleted?.Invoke(this, EventArgs.Empty);
                 return;
             }
@@ -105,16 +115,19 @@ public abstract class TaskBase : TaskDateDefinition, ITask
             }
 
             await StateMachine.Wait();
-            Document?.LastExecutionUtc = DateTime.UtcNow;
-            Document?.LastSuccessExecutionInUtc = DateTime.UtcNow;
+            lastExecutionUtc = DateTime.UtcNow;
+            Document?.LastSuccessExecutionInUtc = lastExecutionUtc;
+            Result = TaskRunResult.Success;
         }
         catch (ActionContinueException ex)
         {
-            Document?.LastExecutionUtc = DateTime.UtcNow.AddMinutes(-15);
-            
+            // retry 15 minutes earlier than Delay
+            lastExecutionUtc = DateTime.UtcNow.AddMinutes(-15);
+            Result = TaskRunResult.Retry;
         }
         catch (Exception ex)
         {
+            Result = ex is TimeoutException ? TaskRunResult.Timeout : TaskRunResult.Error;
             if (PanicOnException)
                 CaptureError("CriticalTaskException", ex);
             
@@ -126,12 +139,22 @@ public abstract class TaskBase : TaskDateDefinition, ITask
             ConsoleLog("");
             ConsoleLog("");
             ConsoleLog("");
+            lastExecutionUtc = DateTime.UtcNow;
         }
         
-        await OnFinish();
-        Document?.LastExecutionUtc = DateTime.UtcNow;
-        TaskDefinition?.Update();
+        await FinishOnce();
+        Document?.LastExecutionUtc = lastExecutionUtc;
+        HasReachedEnd = true;
         OnCompleted?.Invoke(this, EventArgs.Empty);
+    }
+
+    // OnFinish runs once per run: the task manager also calls it when the run passes its time limit
+    internal async Task FinishOnce()
+    {
+        if (Interlocked.Exchange(ref _onFinishCalled, 1) == 1)
+            return;
+
+        await OnFinish();
     }
 
     protected void CaptureError(string problem, Exception? ex = null, params string[] tags)

@@ -15,6 +15,9 @@ public class HostMachineDocument : MongoDocument
     public DateTime? LastTickUtc { get; set; }
     public DateTime? StartTimeUtc { get; set; }
 
+    // TaskManagerService.TaskSchemaVersion of the running app, null for apps from before TaskStates
+    public int? TaskSchemaVersion { get; set; }
+
     // set from the app on first start, changeable from the UI
     public HostMachineType? MachineType { get; set; }
 

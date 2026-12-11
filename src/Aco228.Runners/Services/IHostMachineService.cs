@@ -58,6 +58,7 @@ public class HostMachineService : IHostMachineService
         
         _document.MachineType ??= DefaultMachineType;
         _document.StartTimeUtc =  DateTime.UtcNow;
+        _document.TaskSchemaVersion = Background.TaskManagerService.TaskSchemaVersion;
         await HostMachineRepo.InsertOrUpdateAsync(_document);
 
         return this;

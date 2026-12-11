@@ -2,6 +2,7 @@
 using Aco228.MongoDb.Extensions.MongoDocuments;
 using Aco228.Runners.Documents;
 using Aco228.Runners.Models.Resources;
+using Aco228.Runners.Models.Tasks;
 using Aco228.Runners.Models.Timings;
 
 
@@ -12,10 +13,9 @@ public interface ITaskDefinition
     string? Category { get; }
     Type Type { get; }
     string Name { get; }
-    TaskDocument Document { get;}
+    TaskStateDocument Document { get;}
     DateTime? LastExecutionInUtc { get; }
     DateTime? LastSuccessExecutionInUtc { get; }
-    Task Update(TaskDocument? document = null);
 }
 
 public class TaskDefinition : TaskDateDefinition, ITaskDefinition
@@ -23,7 +23,9 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
     public string? Category { get; set; }
     public Type Type { get; set; }
     public string Name => Type.Name;
-    public TaskDocument Document { get; internal set; }
+    public TaskStateDocument Document { get; internal set; }
+    public TaskRunMode RunMode { get; set; } = TaskRunMode.Shared;
+    public bool IsShared => RunMode == TaskRunMode.Shared;
     public override HourWindow From => Document.From;
     public override HourWindow To => Document.To;
     public override DelayWindow Delay => Document.Delay;
@@ -47,6 +49,7 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
         Category = instance!.Category;
         ResourceProfile = instance.ResourceProfile;
         IsHeavyAllowedOnWebServer = instance.IsHeavyAllowedOnWebServer;
+        RunMode = TaskCollection.RunModes.TryGetValue(Type, out var registeredMode) ? registeredMode : instance.RunMode;
         return instance;
     }
 
@@ -57,16 +60,5 @@ public class TaskDefinition : TaskDateDefinition, ITaskDefinition
         task.Name = Name;
         task.TaskDefinition = this;
         return task;
-    }
-
-    public async Task Update(TaskDocument? document = null)
-    {
-        if (document != null)
-        {
-            Document = document;
-        }
-        
-        Document.LastExecutionUtc = DateTime.UtcNow;
-        await Document.InsertOrUpdateAsync();
     }
 }

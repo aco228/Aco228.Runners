@@ -7,6 +7,7 @@ using Aco228.Runners.Core;
 using Aco228.Runners.Core.Tasks;
 using Aco228.Runners.Models.Actions.Exceptions;
 using Aco228.Runners.Models.Resources;
+using Aco228.Runners.Models.Tasks;
 using Aco228.Runners.Services;
 using Aco228.Runners.Services.Background;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,9 +17,14 @@ namespace Aco228.Runners;
 internal static class TaskCollection
 {
     public static List<Type> Tasks { get; set; } = new();
+    // run mode set at registration, for tasks from libraries that can't override TaskBase.RunMode
+    public static Dictionary<Type, TaskRunMode> RunModes { get; } = new();
 
-    public static void Add(Type type)
+    public static void Add(Type type, TaskRunMode? runMode = null)
     {
+        if (runMode != null)
+            RunModes[type] = runMode.Value;
+
         if (Tasks.Any(x => x.FullName == type.FullName))
             return;
         
@@ -33,19 +39,20 @@ public static class ServiceExtensions
         services.RegisterRepositoriesFromAssembly<T>(typeof(ServiceExtensions).Assembly);
     }
 
-    public static void RegisterTaskByType(this IServiceCollection services, Type type)
+    public static void RegisterTaskByType(this IServiceCollection services, Type type, TaskRunMode? runMode = null)
     {
-        TaskCollection.Add(type);
+        TaskCollection.Add(type, runMode);
     }
     
-    public static void RegisterTask<T>(this IServiceCollection services) where T : TaskBase
+    public static void RegisterTask<T>(this IServiceCollection services, TaskRunMode? runMode = null) where T : TaskBase
     {
-        TaskCollection.Add(typeof(T));
+        TaskCollection.Add(typeof(T), runMode);
     }
 
     public static void ClearBackgroundTasks(this IServiceCollection services)
     {
         TaskCollection.Tasks.Clear();
+        TaskCollection.RunModes.Clear();
     }
 
     public static void RegisterTaskManager(this IServiceCollection services, bool isSyncRequired, bool canPerformRestart = true)
