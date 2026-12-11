@@ -28,6 +28,8 @@ public class TaskManagerService : HostServiceBase
     public static event Action? OnStateChanged;
     public bool IsPaused => PauseUntil != null;
     public bool IsOnShutdown => _shutdownRequestedDate != null;
+    // no new tasks and no exit until RequestShutdown or CancelDrain (distributed build)
+    public bool IsDraining => _drainOnly;
     public DateTime? ShutdownRequestedDate => _shutdownRequestedDate;
 
     public DateTime? PauseUntil { get; set; } = null;
@@ -49,6 +51,7 @@ public class TaskManagerService : HostServiceBase
 
     private DateTime? _shutdownRequestedDate = null;
     private bool _rebuildOnShutdown = false;
+    private bool _drainOnly = false;
     private readonly TaskStateStore _store;
     private readonly IMongoRepo<HostMachineDocument> _hostMachineRepo;
     private DateTime _lastSharedGuardCheckUtc = DateTime.MinValue;
@@ -251,6 +254,12 @@ public class TaskManagerService : HostServiceBase
             _shutdownRequestedDate = null;
             _rebuildOnShutdown = false;
             OnStateChanged?.Invoke();
+        }
+
+        if (_shutdownRequestedDate != null && _drainOnly)
+        {
+            Console.WriteLine("--- Draining, waiting for the new build. Running: " + string.Join(", ", RunningTasks.Values.Select(x => x.Name)));
+            return;
         }
 
         if (_shutdownRequestedDate != null)
@@ -504,6 +513,16 @@ public class TaskManagerService : HostServiceBase
         if (TaskManagerConstants.CanPerformRestart == false)
             return;
 
+        if (_shutdownRequestedDate != null && _drainOnly && !rebuild)
+        {
+            // drained for a distributed build: the 25 min wait for running tasks starts now
+            Console.WriteLine("[[- TASK MANAGER RECEIVED RESTART (drain -> shutdown)");
+            _drainOnly = false;
+            _shutdownRequestedDate = DateTime.Now;
+            OnStateChanged?.Invoke();
+            return;
+        }
+
         if (_shutdownRequestedDate != null)
         {
             Console.WriteLine("[[- TASK MANAGER RECEIVED RESTART (already in shutdown mode -- ignored)");
@@ -516,6 +535,28 @@ public class TaskManagerService : HostServiceBase
         if (rebuild)
             SelfUpdateService.StartRebuild();
 
+        OnStateChanged?.Invoke();
+    }
+
+    public void RequestDrain()
+    {
+        if (TaskManagerConstants.CanPerformRestart == false || _shutdownRequestedDate != null)
+            return;
+
+        Console.WriteLine("[[- TASK MANAGER DRAIN (no new tasks until the new build)");
+        _drainOnly = true;
+        _shutdownRequestedDate = DateTime.Now;
+        OnStateChanged?.Invoke();
+    }
+
+    public void CancelDrain()
+    {
+        if (!_drainOnly)
+            return;
+
+        Console.WriteLine("[[- TASK MANAGER DRAIN CANCELLED");
+        _drainOnly = false;
+        _shutdownRequestedDate = null;
         OnStateChanged?.Invoke();
     }
 
