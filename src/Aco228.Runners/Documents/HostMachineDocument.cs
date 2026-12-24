@@ -34,6 +34,10 @@ public class HostMachineDocument : MongoDocument
     // set from the UI: this app instance may build apps for the distributed build (never on debug machines)
     public bool CanBuild { get; set; }
 
+    // set from the UI: notify on slack when the machine stops sending heartbeats
+    public bool IsOfflineAlertEnabled { get; set; }
+    public DateTime? LastOfflineAlertUtc { get; set; }
+
     // distributed build: build id the app runs and what it is doing with the next build, written by the app
     public string? BuildId { get; set; }
     public string? BuildState { get; set; }
