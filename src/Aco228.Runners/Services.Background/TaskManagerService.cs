@@ -247,10 +247,12 @@ public class TaskManagerService : HostServiceBase
         UpdateThrottle();
         _minute.Observe(this);
         await FlushMinuteStats();
-        if (_shutdownRequestedDate != null && _rebuildOnShutdown && SelfUpdateService.State == SelfUpdateState.Failed)
+        if (_shutdownRequestedDate != null && _rebuildOnShutdown && SelfUpdateService.State is SelfUpdateState.Failed or SelfUpdateState.NothingChanged)
         {
             // Failed build costs nothing: leave shutdown mode and keep running the current version
-            Console.WriteLine("--- Rebuild failed, shutdown cancelled");
+            Console.WriteLine(SelfUpdateService.State == SelfUpdateState.Failed
+                ? "--- Rebuild failed, shutdown cancelled"
+                : "--- Nothing changed, shutdown cancelled");
             _shutdownRequestedDate = null;
             _rebuildOnShutdown = false;
             OnStateChanged?.Invoke();
@@ -270,7 +272,7 @@ public class TaskManagerService : HostServiceBase
                 return;
             }
 
-            if (_rebuildOnShutdown && SelfUpdateService.IsBuilding)
+            if (_rebuildOnShutdown && SelfUpdateService.State != SelfUpdateState.Succeeded)
             {
                 Console.WriteLine("--- Under shutdown mode. Waiting for rebuild");
                 return;
@@ -506,9 +508,10 @@ public class TaskManagerService : HostServiceBase
 
     /// <param name="rebuild">
     /// Also build the new version (SelfUpdateService) while running tasks finish.
-    /// The app exits only after the build succeeded; a failed build cancels the shutdown.
+    /// The app exits only after the build succeeded; a failed build or no new commits cancel the shutdown.
     /// </param>
-    public void RequestShutdown(bool rebuild = false)
+    /// <param name="forceBuild">Build even if nothing changed since the running build.</param>
+    public void RequestShutdown(bool rebuild = false, bool forceBuild = false)
     {
         if (TaskManagerConstants.CanPerformRestart == false)
             return;
@@ -533,7 +536,7 @@ public class TaskManagerService : HostServiceBase
         _rebuildOnShutdown = rebuild;
         _shutdownRequestedDate = DateTime.Now;
         if (rebuild)
-            SelfUpdateService.StartRebuild();
+            SelfUpdateService.StartRebuild(forceBuild);
 
         OnStateChanged?.Invoke();
     }
