@@ -52,6 +52,7 @@ public class TaskManagerService : HostServiceBase
     private DateTime? _shutdownRequestedDate = null;
     private bool _rebuildOnShutdown = false;
     private bool _drainOnly = false;
+    private bool _restartOnly = false;
     private readonly TaskStateStore _store;
     private readonly IMongoRepo<HostMachineDocument> _hostMachineRepo;
     private DateTime _lastSharedGuardCheckUtc = DateTime.MinValue;
@@ -538,6 +539,27 @@ public class TaskManagerService : HostServiceBase
         if (rebuild)
             SelfUpdateService.StartRebuild(forceBuild);
 
+        OnStateChanged?.Invoke();
+    }
+
+    // restart on the current version. A rebuild or a downloaded build already waiting to restart is left alone
+    public void RequestRestart()
+    {
+        if (_shutdownRequestedDate != null && !_drainOnly)
+            return;
+
+        RequestShutdown();
+        _restartOnly = _shutdownRequestedDate != null;
+    }
+
+    public void CancelRestart()
+    {
+        if (!_restartOnly)
+            return;
+
+        Console.WriteLine("[[- TASK MANAGER RESTART CANCELLED");
+        _restartOnly = false;
+        _shutdownRequestedDate = null;
         OnStateChanged?.Invoke();
     }
 

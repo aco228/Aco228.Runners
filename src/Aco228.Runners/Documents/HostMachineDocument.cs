@@ -42,4 +42,10 @@ public class HostMachineDocument : MongoDocument
     public string? BuildId { get; set; }
     public string? BuildState { get; set; }
     public DateTime? BuildStateUtc { get; set; }
+
+    // restart only: the request the app is restarting for, what it is doing, and the last request it has restarted for
+    public string? RestartId { get; set; }
+    public string? RestartState { get; set; }
+    public DateTime? RestartStateUtc { get; set; }
+    public string? RestartedId { get; set; }
 }
